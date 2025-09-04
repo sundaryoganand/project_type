@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Speech Emotion Recognition (Children's Voices) – CNN+LSTM (Conv1D + BiLSTM) Pipeline
+------------------------------------------------------------------------------------
+- Loads .wav files from a dataset directory organized as dataset/<EMOTION>/<file>.wav
+- Extracts MFCC features over time
+- Builds a small CNN+BiLSTM classifier in Keras
+- Trains with EarlyStopping and class weights
+- Evaluates with accuracy, macro-F1, classification report, and confusion matrix
+- Saves the trained model and label encoder
+
+Usage:
+    python ser_cnn_lstm.py --data_dir path/to/dataset --epochs 40 --batch_size 32
+"""
+import os
+import argparse
+import glob
+import numpy as np
+import librosa
+import librosa.display  # noqa: F401 (useful for debugging/visualization)
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import classification_report, confusion_matrix, f1_score, accuracy_score
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks
+import joblib
+
+def extract_mfcc_sequence(
+    wav_path: str,
+    sr: int = 16000,
+    n_mfcc: int = 40,
+    hop_length: int = 512,
+    n_fft: int = 1024,
+    target_frames: int = 200,
+) -> np.ndarray:
+    """
+    Load audio, compute MFCCs, and pad/trim to fixed number of frames.
+    Returns array of shape (target_frames, n_mfcc).
+    """
+    y, sr = librosa.load(wav_path, sr=sr, mono=True)
+    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=n_mfcc, hop_length=hop_length, n_fft=n_fft)
+    # (n_mfcc, time) -> (time, n_mfcc)
+    mfcc = mfcc.T
+
+    # Normalize per-utterance (mean-variance norm)
+    mean = np.mean(mfcc, axis=0, keepdims=True)
+    std = np.std(mfcc, axis=0, keepdims=True) + 1e-9
+    mfcc = (mfcc - mean) / std
+
+    # Pad or trim to target_frames
+    if mfcc.shape[0] < target_frames:
+        pad_width = target_frames - mfcc.shape[0]
+        mfcc = np.pad(mfcc, ((0, pad_width), (0, 0)), mode='constant')
+    else:
+        mfcc = mfcc[:target_frames, :]
+
+    return mfcc.astype(np.float32)
+
+def load_dataset(data_dir: str, target_frames: int = 200, n_mfcc: int = 40):
+    """
+    Expects:
+        data_dir/
+            angry/*.wav
+            happy/*.wav
+            sad/*.wav
+            neutral/*.wav
+            ...
+    Returns X (num_samples, T, n_mfcc), y (labels as strings)
+    """
+    X, y = [], []
+    # Emotions = subfolder names
+    subdirs = [d for d in os.listdir(data_dir) if os.path.isdir(os.path.join(data_dir, d))]
+    if not subdirs:
+        raise ValueError(f"No subdirectories/emotion folders found inside {data_dir}")
+
+    for emotion in sorted(subdirs):
+        wavs = glob.glob(os.path.join(data_dir, emotion, "*.wav"))
+        if not wavs:
+            # skip empty folders
+            continue
+        for w in wavs:
+            try:
+                mfcc = extract_mfcc_sequence(w, target_frames=target_frames, n_mfcc=n_mfcc)
+                X.append(mfcc)
+                y.append(emotion)
+            except Exception as e:
+                print(f"[WARN] Failed to process {w}: {e}")
+                continue
+    if not X:
+        raise ValueError("No .wav files were successfully loaded. Check your dataset path and format.")
+    X = np.stack(X, axis=0)  # (N, T, n_mfcc)
+    y = np.array(y)
+    return X, y
+
+def build_model(time_steps: int, n_mfcc: int, num_classes: int) -> tf.keras.Model:
+    """
+    CNN + BiLSTM hybrid:
+        - 1D Conv along time to learn local temporal patterns
+        - BiLSTM to capture long-range temporal dependencies
+        - Dense classification head
+    """
+    inputs = layers.Input(shape=(time_steps, n_mfcc))
+    x = layers.Conv1D(filters=128, kernel_size=5, padding="same", activation="relu")(inputs)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+
+    x = layers.Conv1D(filters=128, kernel_size=5, padding="same", activation="relu")(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+
+    x = layers.Bidirectional(layers.LSTM(128, return_sequences=False))(x)
+    x = layers.Dropout(0.3)(x)
+
+    x = layers.Dense(128, activation="relu")(x)
+    x = layers.Dropout(0.3)(x)
+
+    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    model = models.Model(inputs, outputs)
+    model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+                  loss="sparse_categorical_crossentropy",
+                  metrics=["accuracy"])
+    return model
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data_dir", type=str, required=True, help="Path to dataset root directory")
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--val_split", type=float, default=0.2)
+    parser.add_argument("--test_split", type=float, default=0.1)
+    parser.add_argument("--frames", type=int, default=200, help="Target number of time frames per sample")
+    parser.add_argument("--n_mfcc", type=int, default=40)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--model_out", type=str, default="ser_cnn_lstm.keras")
+    parser.add_argument("--le_out", type=str, default="label_encoder.pkl")
+    args = parser.parse_args()
+
+    np.random.seed(args.seed)
+    tf.random.set_seed(args.seed)
+
+    print("[INFO] Loading dataset...")
+    X, y = load_dataset(args.data_dir, target_frames=args.frames, n_mfcc=args.n_mfcc)
+    print(f"[INFO] Loaded X={X.shape}, labels={len(np.unique(y))}: {sorted(np.unique(y).tolist())}")
+
+    print("[INFO] Encoding labels...")
+    le = LabelEncoder()
+    y_enc = le.fit_transform(y)
+
+    # Train/val/test split
+    X_temp, X_test, y_temp, y_test = train_test_split(X, y_enc, test_size=args.test_split,
+                                                      random_state=args.seed, stratify=y_enc)
+    val_size = args.val_split / (1 - args.test_split)
+    X_train, X_val, y_train, y_val = train_test_split(X_temp, y_temp, test_size=val_size,
+                                                      random_state=args.seed, stratify=y_temp)
+
+    # Class weights for imbalance
+    classes = np.unique(y_train)
+    class_weights = compute_class_weight(class_weight="balanced", classes=classes, y=y_train)
+    class_weight_dict = {int(c): float(w) for c, w in zip(classes, class_weights)}
+    print(f"[INFO] Class weights: {class_weight_dict}")
+
+    print("[INFO] Building model...")
+    model = build_model(time_steps=X.shape[1], n_mfcc=X.shape[2], num_classes=len(le.classes_))
+    model.summary()
+
+    es = callbacks.EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True)
+    rlrop = callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, verbose=1)
+
+    print("[INFO] Training...")
+    history = model.fit(
+        X_train, y_train,
+        validation_data=(X_val, y_val),
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        class_weight=class_weight_dict,
+        callbacks=[es, rlrop],
+        verbose=1
+    )
+
+    print("[INFO] Evaluating...")
+    y_pred_prob = model.predict(X_test)
+    y_pred = np.argmax(y_pred_prob, axis=1)
+
+    acc = accuracy_score(y_test, y_pred)
+    f1 = f1_score(y_test, y_pred, average="macro")
+    print(f"[RESULT] Test Accuracy: {acc:.4f}")
+    print(f"[RESULT] Test Macro-F1: {f1:.4f}")
+
+    print("\n[RESULT] Classification Report")
+    print(classification_report(y_test, y_pred, target_names=le.classes_))
+
+    print("[RESULT] Confusion Matrix (rows=true, cols=pred):")
+    print(confusion_matrix(y_test, y_pred))
+
+    print(f"[INFO] Saving model to {args.model_out} and label encoder to {args.le_out}")
+    model.save(args.model_out)
+    joblib.dump(le, args.le_out)
+
+if __name__ == "__main__":
+    main()
